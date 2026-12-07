@@ -12,8 +12,8 @@ import org.junit.Before
 import org.junit.Test
 
 /**
- * TempMail.lol v2 client tests against a local MockWebServer.
- * No real API key, no network — the fake key "test-key" is used.
+ * Guerrilla Mail client tests against a local MockWebServer.
+ * No account, no key, no network — the API is keyless.
  */
 class TempMailClientTest {
 
@@ -24,7 +24,7 @@ class TempMailClientTest {
     fun setUp() {
         server = MockWebServer()
         server.start()
-        val base = server.url("/v2").toString().removeSuffix("/")
+        val base = server.url("/ajax.php").toString().removeSuffix("/")
         client = TempMailClient(baseUrl = base)
     }
 
@@ -36,52 +36,36 @@ class TempMailClientTest {
     @Test
     fun createInbox_returnsAddressAndToken() {
         server.enqueue(
-            MockResponse().setBody("""{"address":"x7k2@tempmail.lol","token":"tok-abc"}"""),
+            MockResponse().setBody(
+                """{"email_addr":"rjoorwvc@guerrillamailblock.com","sid_token":"tok-abc","alias":"x"}""",
+            ),
         )
-        val inbox = client.createInbox("test-key")
-        assertEquals("x7k2@tempmail.lol", inbox.address)
+        val inbox = client.createInbox()
+        assertEquals("rjoorwvc@guerrillamailblock.com", inbox.address)
         assertEquals("tok-abc", inbox.token)
 
         val request = server.takeRequest()
-        assertEquals("Bearer test-key", request.getHeader("Authorization"))
-        assertEquals("/v2/inbox/create", request.path)
+        assertEquals("/ajax.php?f=get_email_address&lang=en", request.path)
     }
 
     @Test
-    fun createInbox_captchaRequired_throwsCaptchaException() {
+    fun createInbox_serverError_throwsApiExceptionWithStatus() {
         server.enqueue(
-            MockResponse().setResponseCode(403).setBody(
-                """{"error":"captcha_required","message":"Complete a captcha first","captcha_required":true}""",
-            ),
+            MockResponse().setResponseCode(500).setBody("boom"),
         )
         try {
-            client.createInbox("test-key")
-            fail("Expected CaptchaRequiredException")
-        } catch (e: TempMailClient.CaptchaRequiredException) {
-            assertTrue(e.message!!.contains("captcha", ignoreCase = true))
-        }
-    }
-
-    @Test
-    fun createInbox_badKey_throwsApiExceptionWithStatus() {
-        server.enqueue(
-            MockResponse().setResponseCode(401).setBody(
-                """{"error":"invalid_api_key","message":"Invalid API key"}""",
-            ),
-        )
-        try {
-            client.createInbox("bad-key")
+            client.createInbox()
             fail("Expected ApiException")
         } catch (e: TempMailClient.ApiException) {
-            assertEquals(401, e.status)
+            assertEquals(500, e.status)
         }
     }
 
     @Test
-    fun getInbox_parsesEmailsAndExpiredFlag() {
+    fun getInbox_parsesEmails() {
         server.enqueue(
             MockResponse().setBody(
-                """{"emails":[{"from":"noreply@eskimo.com","subject":"Your code","body":"Your verification code is 482913.","date":1700000000000}],"expired":false}""",
+                """{"list":[{"mail_from":"noreply@eskimo.com","mail_subject":"Your code","mail_body":"Your verification code is 482913.","mail_id":2,"mail_timestamp":1796622841}],"count":"1","email":"x@guerrillamailblock.com"}""",
             ),
         )
         val state = client.getInbox("tok-abc")
@@ -95,7 +79,7 @@ class TempMailClientTest {
     fun waitForCode_findsCodeInFirstPoll() = runTest {
         server.enqueue(
             MockResponse().setBody(
-                """{"emails":[{"from":"noreply@eskimo.com","subject":"Your verification code","body":"Your code is 482913.","date":1700000000000}],"expired":false}""",
+                """{"list":[{"mail_from":"noreply@eskimo.com","mail_subject":"Your verification code","mail_body":"Your code is 482913.","mail_id":2,"mail_timestamp":1796622841}]}""",
             ),
         )
         val code = client.waitForCode("tok-abc", timeoutMs = 5_000L, pollMs = 100L)
@@ -103,19 +87,21 @@ class TempMailClientTest {
     }
 
     @Test
-    fun waitForCode_expiredInbox_returnsNull() = runTest {
+    fun waitForCode_skipsWelcomeEmailButFindsCode() = runTest {
         server.enqueue(
-            MockResponse().setBody("""{"emails":[],"expired":true}"""),
+            MockResponse().setBody(
+                """{"list":[{"mail_from":"no-reply@guerrillamail.com","mail_subject":"Welcome to Guerrilla Mail","mail_body":"Your disposable email address has been created.","mail_id":1,"mail_timestamp":1796622841},{"mail_from":"noreply@eskimo.com","mail_subject":"Your verification code","mail_body":"Your code is 482913.","mail_id":2,"mail_timestamp":1796622842}]}""",
+            ),
         )
         val code = client.waitForCode("tok-abc", timeoutMs = 5_000L, pollMs = 100L)
-        assertNull(code)
+        assertEquals("482913", code)
     }
 
     @Test
     fun waitForCode_noCodeWithinTimeout_returnsNull() = runTest {
         repeat(10) {
             server.enqueue(
-                MockResponse().setBody("""{"emails":[],"expired":false}"""),
+                MockResponse().setBody("""{"list":[]}"""),
             )
         }
         val code = client.waitForCode("tok-abc", timeoutMs = 350L, pollMs = 100L)
