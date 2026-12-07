@@ -183,10 +183,6 @@ class EskimoAutoService : AccessibilityService() {
             return false
         }
         AppLog.i("Root OK.")
-        if (Prefs.getApiKey(applicationContext).isBlank()) {
-            AppLog.e("TempMail API key is empty. Enter it in Settings first. Stopped.")
-            return false
-        }
         if (Prefs.getReferralCode(applicationContext).isBlank()) {
             AppLog.e("Referral code is empty. Enter your main account's referral code in Settings first. Stopped.")
             return false
@@ -209,11 +205,8 @@ class EskimoAutoService : AccessibilityService() {
         LoopState.setStep("Creating temp inbox…")
         val inbox = try {
             withContext(Dispatchers.IO) {
-                tempMail.createInbox(Prefs.getApiKey(applicationContext))
+                tempMail.createInbox()
             }
-        } catch (e: TempMailClient.CaptchaRequiredException) {
-            AppLog.e("TempMail captcha required: ${e.message}")
-            return false
         } catch (e: Exception) {
             AppLog.e("Could not create temp inbox: ${e.message}")
             return false
