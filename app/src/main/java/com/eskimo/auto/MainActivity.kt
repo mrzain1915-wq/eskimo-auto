@@ -44,7 +44,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
@@ -106,7 +105,6 @@ fun EskimoAutoScreen() {
     val status by LoopState.status.collectAsState()
     val logLines by AppLog.lines.collectAsState()
 
-    var apiKey by remember { mutableStateOf(Prefs.getApiKey(context)) }
     var referralCode by remember { mutableStateOf(Prefs.getReferralCode(context)) }
     var targetPackage by remember { mutableStateOf(Prefs.getTargetPackage(context)) }
     var clearPackage by remember { mutableStateOf(Prefs.getClearPackage(context)) }
@@ -221,12 +219,6 @@ fun EskimoAutoScreen() {
                     onAction = { refreshChecks() },
                 )
                 CheckRow(
-                    label = "TempMail API key saved",
-                    ok = apiKey.isNotBlank(),
-                    actionLabel = null,
-                    onAction = {},
-                )
-                CheckRow(
                     label = "Referral code saved",
                     ok = referralCode.isNotBlank(),
                     actionLabel = null,
@@ -254,15 +246,6 @@ fun EskimoAutoScreen() {
                 Text(text = "Settings", fontWeight = FontWeight.Bold, fontSize = 16.sp)
                 Spacer(modifier = Modifier.height(8.dp))
                 TextField(
-                    value = apiKey,
-                    onValueChange = { apiKey = it },
-                    label = { Text("TempMail.lol API key") },
-                    visualTransformation = PasswordVisualTransformation(),
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = true,
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                TextField(
                     value = referralCode,
                     onValueChange = { referralCode = it },
                     label = { Text("Your main account referral code") },
@@ -288,7 +271,6 @@ fun EskimoAutoScreen() {
                 Spacer(modifier = Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(onClick = {
-                        Prefs.setApiKey(context, apiKey)
                         Prefs.setReferralCode(context, referralCode)
                         Prefs.setTargetPackage(context, targetPackage)
                         Prefs.setClearPackage(context, clearPackage)
@@ -319,7 +301,7 @@ fun EskimoAutoScreen() {
                             scope.launch {
                                 val result = withContext(Dispatchers.IO) {
                                     runCatching {
-                                        TempMailClient().createInbox(apiKey.trim())
+                                        TempMailClient().createInbox()
                                     }
                                 }
                                 testingMail = false
@@ -330,13 +312,13 @@ fun EskimoAutoScreen() {
                                 }
                             }
                         },
-                        enabled = !testingMail && apiKey.isNotBlank(),
+                        enabled = !testingMail,
                     ) {
                         Text(if (testingMail) "Testing…" else "Test TempMail")
                     }
                 }
                 Text(
-                    text = "The API key is stored only on this phone, in the app's own settings. It is never sent anywhere except to api.tempmail.lol.",
+                    text = "Temp mail is Guerrilla Mail — no account, no signup, no key needed. A fresh inbox is created each loop.",
                     fontSize = 12.sp,
                     color = Color.DarkGray,
                 )
