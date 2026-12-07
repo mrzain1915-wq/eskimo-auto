@@ -5,5 +5,7 @@
     android:accessibilityFlags="flagReportViewIds|flagRetrieveInteractiveWindows"
     android:canRetrieveWindowContent="true"
     android:description="@string/accessibility_service_label"
-    android:notificationTimeout="100"
-    android:packageNames="travel.eskimo.esim" />
+    android:notificationTimeout="100" />
+<!-- No android:packageNames here on purpose: the target app is typed in
+     by the user in Settings, so the service must see every app's windows.
+     The loop only ever acts on the configured target package. -->
