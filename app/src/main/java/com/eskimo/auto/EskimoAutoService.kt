@@ -1,0 +1,546 @@
+package com.eskimo.auto
+
+import android.accessibilityservice.AccessibilityService
+import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.Bundle
+import android.os.PowerManager
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/**
+ * Accessibility automation for the Eskimo signup loop.
+ *
+ * Bound ONLY to travel.eskimo.esim (see accessibility_service_config.xml).
+ * The user enables it once in Settings > Accessibility > Eskimo Auto.
+ *
+ * What one loop does:
+ *   1. Create a fresh temp-mail inbox (TempMail.lol API, key from Settings).
+ *   2. Open Eskimo, type the temp address into the email field.
+ *   3. Type the main account's referral code into the referral field,
+ *      so the referral counts to the main account.
+ *   4. Submit, wait for the verification-code screen.
+ *   5. Read the code from the temp inbox and type it in.
+ *   6. Wait for the success screen (account created, trial + eSIM).
+ *   7. Wipe Eskimo's app data via root (`pm clear`) and repeat.
+ *
+ * IMPORTANT: the loop NEVER deletes the Eskimo account. Eskimo
+ * permanently bars a phone from signing up again with a referral/gift
+ * code after its account is deleted — deleting would kill the loop.
+ *
+ * The exact Eskimo signup screens are NOT known yet (no screenshots
+ * were available when this was built). All matching is by visible text
+ * (case-insensitive "contains"), with generous waits and retries.
+ * If a screen does not match, the loop STOPS safely, logs the visible
+ * texts of that screen, and waits for the user — it never taps blindly.
+ */
+class EskimoAutoService : AccessibilityService() {
+
+    companion object {
+        const val ESKIMO_PACKAGE = "travel.eskimo.esim"
+
+        private const val STEP_TIMEOUT_EMAIL_SCREEN_MS = 60_000L
+        private const val STEP_TIMEOUT_CODE_SCREEN_MS = 60_000L
+        private const val STEP_TIMEOUT_SUCCESS_MS = 60_000L
+        private const val CODE_WAIT_MS = 120_000L
+        private const val POLL_INTERVAL_MS = 500L
+        private const val ACTION_DELAY_MS = 1_000L
+    }
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var loopJob: kotlinx.coroutines.Job? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+
+    private val tempMail = TempMailClient()
+
+    private val commandReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            when (intent.action) {
+                LoopState.ACTION_START_LOOP -> startLoop()
+                LoopState.ACTION_STOP_LOOP -> stopLoop("Stopped by user.")
+            }
+        }
+    }
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        AppLog.init(applicationContext)
+        LoopState.setServiceConnected(true)
+        ContextCompat.registerReceiver(
+            this,
+            commandReceiver,
+            IntentFilter().apply {
+                addAction(LoopState.ACTION_START_LOOP)
+                addAction(LoopState.ACTION_STOP_LOOP)
+            },
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        AppLog.i("Eskimo Auto service connected. Accessibility is ON.")
+        if (Prefs.isLoopWanted(applicationContext)) {
+            AppLog.i("Loop was wanted — resuming.")
+            startLoop()
+        }
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent) {
+        // The loop polls rootInActiveWindow directly; events are only used
+        // to know Eskimo is alive and in the foreground. Nothing to do here.
+    }
+
+    override fun onInterrupt() {
+        AppLog.e("Accessibility service interrupted.")
+        stopLoop("Service interrupted.")
+    }
+
+    override fun onDestroy() {
+        try {
+            unregisterReceiver(commandReceiver)
+        } catch (_: Exception) {
+        }
+        loopJob?.cancel()
+        releaseWakeLock()
+        LoopState.setServiceConnected(false)
+        LoopState.setRunning(false)
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
+    // ------------------------------------------------------------------
+    // Loop control
+    // ------------------------------------------------------------------
+
+    private fun startLoop() {
+        if (loopJob?.isActive == true) {
+            AppLog.i("Loop is already running.")
+            return
+        }
+        Prefs.setLoopWanted(applicationContext, true)
+        loopJob = serviceScope.launch {
+            LoopState.setRunning(true)
+            acquireWakeLock()
+            try {
+                if (!preflight()) {
+                    Prefs.setLoopWanted(applicationContext, false)
+                    return@launch
+                }
+                AppLog.i("Loop started. Leave the phone alone — it runs by itself.")
+                while (isActive && Prefs.isLoopWanted(applicationContext)) {
+                    val ok = runOneLoop()
+                    if (!ok) {
+                        AppLog.e("Loop stopped: a step failed. See the log above.")
+                        Prefs.setLoopWanted(applicationContext, false)
+                        break
+                    }
+                    val done = Prefs.getLoopsDone(applicationContext) + 1
+                    Prefs.setLoopsDone(applicationContext, done)
+                    LoopState.incrementLoops()
+                    LoopState.setStep("Loop $done done — resting 2s")
+                    AppLog.i("Loop $done done. Referral counted, account created.")
+                    delay(2_000L)
+                }
+            } finally {
+                releaseWakeLock()
+                LoopState.setRunning(false)
+                LoopState.setStep("Idle")
+            }
+        }
+    }
+
+    private fun stopLoop(reason: String) {
+        Prefs.setLoopWanted(applicationContext, false)
+        loopJob?.cancel()
+        loopJob = null
+        LoopState.setRunning(false)
+        LoopState.setStep("Idle")
+        AppLog.i(reason)
+    }
+
+    private suspend fun preflight(): Boolean {
+        LoopState.setStep("Checking root, settings, Eskimo…")
+        if (!RootHelper.hasRoot()) {
+            AppLog.e("No root access (su failed). The loop needs root to clear Eskimo data between loops. Stopped.")
+            return false
+        }
+        AppLog.i("Root OK.")
+        if (Prefs.getApiKey(applicationContext).isBlank()) {
+            AppLog.e("TempMail API key is empty. Enter it in Settings first. Stopped.")
+            return false
+        }
+        if (Prefs.getReferralCode(applicationContext).isBlank()) {
+            AppLog.e("Referral code is empty. Enter your main account's referral code in Settings first. Stopped.")
+            return false
+        }
+        val launch = packageManager.getLaunchIntentForPackage(ESKIMO_PACKAGE)
+        if (launch == null) {
+            AppLog.e("Eskimo (travel.eskimo.esim) is not installed. Install it from the Play Store first. Stopped.")
+            return false
+        }
+        return true
+    }
+
+    // ------------------------------------------------------------------
+    // One loop iteration
+    // ------------------------------------------------------------------
+
+    /** Returns true when a full account was created, false to stop looping. */
+    private suspend fun runOneLoop(): Boolean {
+        // 1. Fresh temp inbox.
+        LoopState.setStep("Creating temp inbox…")
+        val inbox = try {
+            withContext(Dispatchers.IO) {
+                tempMail.createInbox(Prefs.getApiKey(applicationContext))
+            }
+        } catch (e: TempMailClient.CaptchaRequiredException) {
+            AppLog.e("TempMail captcha required: ${e.message}")
+            return false
+        } catch (e: Exception) {
+            AppLog.e("Could not create temp inbox: ${e.message}")
+            return false
+        }
+        AppLog.i("Temp inbox created: ${inbox.address}")
+
+        // 2. Open Eskimo.
+        LoopState.setStep("Opening Eskimo…")
+        val launch = packageManager.getLaunchIntentForPackage(ESKIMO_PACKAGE)
+            ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (launch == null) {
+            AppLog.e("Eskimo is no longer installed. Stopped.")
+            return false
+        }
+        startActivity(launch)
+        delay(2_000L)
+
+        // 3. Wait for the email screen, then type the address.
+        LoopState.setStep("Waiting for email screen…")
+        val emailNode = waitForNode(STEP_TIMEOUT_EMAIL_SCREEN_MS) { root ->
+            findEditable(root, listOf("email", "e-mail"))
+        }
+        if (emailNode == null) {
+            logScreenDump("email screen")
+            return false
+        }
+        LoopState.setStep("Entering email…")
+        if (!setText(emailNode, inbox.address)) {
+            AppLog.e("Could not type the email address. Stopped.")
+            return false
+        }
+        delay(ACTION_DELAY_MS)
+
+        // 4. Referral field (may be on this screen or a later one).
+        fillReferralIfPresent()
+
+        // 5. Submit.
+        LoopState.setStep("Submitting…")
+        val submit = findClickableNow(
+            listOf("continue", "next", "sign up", "signup", "get started", "create account", "let's go", "lets go"),
+        )
+        if (submit == null) {
+            AppLog.e("No Continue/Next button found after the email field.")
+            logScreenDump("submit step")
+            return false
+        }
+        click(submit)
+        delay(1_500L)
+        fillReferralIfPresent()
+
+        // 6. Wait for the verification-code screen (or an early success).
+        LoopState.setStep("Waiting for verification screen…")
+        val codeScreen = waitFor(STEP_TIMEOUT_CODE_SCREEN_MS) { texts ->
+            isCodeScreen(texts) || isSuccessScreen(texts)
+        }
+        if (!codeScreen) {
+            logScreenDump("verification screen")
+            return false
+        }
+        if (isSuccessScreen(dumpTexts())) {
+            AppLog.i("Reached a success screen without a code step.")
+            return finishLoop()
+        }
+
+        // 7. Read the code from the temp inbox.
+        LoopState.setStep("Waiting for the code email…")
+        val code = withContext(Dispatchers.IO) {
+            tempMail.waitForCode(inbox.token, CODE_WAIT_MS)
+        }
+        if (code.isNullOrBlank()) {
+            AppLog.e("No verification code arrived within ${CODE_WAIT_MS / 1000}s. Stopped.")
+            return false
+        }
+        AppLog.i("Code received, entering it…")
+
+        // 8. Type the code and submit.
+        LoopState.setStep("Entering code…")
+        val codeNode = findEditableNow(listOf("code", "verification", "otp", "confirm"))
+            ?: findEditableNow(emptyList())
+        if (codeNode == null) {
+            AppLog.e("No code field found on the verification screen.")
+            logScreenDump("code entry")
+            return false
+        }
+        if (!setText(codeNode, code)) {
+            AppLog.e("Could not type the verification code. Stopped.")
+            return false
+        }
+        delay(ACTION_DELAY_MS)
+        val verify = findClickableNow(
+            listOf("verify", "confirm", "continue", "next", "submit", "done"),
+        )
+        if (verify != null) click(verify)
+        delay(1_500L)
+
+        // 9. Wait for success.
+        LoopState.setStep("Waiting for success…")
+        val success = waitFor(STEP_TIMEOUT_SUCCESS_MS) { texts -> isSuccessScreen(texts) }
+        if (!success) {
+            AppLog.e("Could not confirm the account was created. Check Eskimo manually — the account may still exist. Stopped to stay safe.")
+            logScreenDump("success check")
+            return false
+        }
+        AppLog.i("Success screen reached — account created.")
+        return finishLoop()
+    }
+
+    /** Wipes Eskimo's app data so the next loop starts fresh. Never deletes the account. */
+    private suspend fun finishLoop(): Boolean {
+        LoopState.setStep("Clearing Eskimo data for the next loop…")
+        val cleared = RootHelper.clearEskimoData()
+        if (!cleared) {
+            AppLog.e("Could not clear Eskimo data (pm clear failed). Stopping so the next loop does not run on a dirty state.")
+            return false
+        }
+        AppLog.i("Eskimo data cleared. Next loop will start fresh.")
+        return true
+    }
+
+    private fun fillReferralIfPresent() {
+        val node = findEditableNow(listOf("referral", "refer", "invite code", "promo code", "referral code"))
+        if (node != null) {
+            val code = Prefs.getReferralCode(applicationContext)
+            if (setText(node, code)) {
+                AppLog.i("Referral code entered.")
+            } else {
+                AppLog.e("Found the referral field but could not type into it.")
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Screen matching helpers (visible text only — no view IDs guessed)
+    // ------------------------------------------------------------------
+
+    private fun dumpTexts(): List<String> {
+        val root = rootInActiveWindow ?: return emptyList()
+        val out = ArrayList<String>()
+        collectTexts(root, out)
+        return out
+    }
+
+    private fun collectTexts(node: AccessibilityNodeInfo, out: MutableList<String>) {
+        node.text?.toString()?.takeIf { it.isNotBlank() }?.let { out.add(it.trim()) }
+        node.contentDescription?.toString()?.takeIf { it.isNotBlank() }?.let { out.add(it.trim()) }
+        @Suppress("DEPRECATION")
+        try {
+            node.hintText?.toString()?.takeIf { it.isNotBlank() }?.let { out.add("hint: ${it.trim()}") }
+        } catch (_: Exception) {
+        }
+        for (i in 0 until node.childCount) {
+            node.getChild(i)?.let { collectTexts(it, out) }
+        }
+    }
+
+    private fun logScreenDump(what: String) {
+        val texts = dumpTexts().take(40)
+        AppLog.e("Timed out waiting for the $what. Visible texts on screen:")
+        if (texts.isEmpty()) {
+            AppLog.e("  (no text found — the screen may still be loading, or Eskimo is not in the foreground)")
+        } else {
+            texts.forEach { AppLog.e("  • $it") }
+        }
+        AppLog.e("If this keeps happening, send this log — the signup screens need to be matched to it.")
+    }
+
+    private fun isCodeScreen(texts: List<String>): Boolean {
+        val joined = texts.joinToString(" ").lowercase()
+        return joined.contains("verif") || joined.contains("otp") ||
+            (joined.contains("code") && joined.contains("enter"))
+    }
+
+    private fun isSuccessScreen(texts: List<String>): Boolean {
+        val joined = texts.joinToString(" ").lowercase()
+        return listOf(
+            "welcome", "dashboard", "your esim", "esim activated",
+            "trial activated", "congratulations", "500 mb", "you're in",
+            "account created",
+        ).any { joined.contains(it) }
+    }
+
+    /** Waits until [predicate] is true for the live screen texts, or times out. */
+    private suspend fun waitFor(timeoutMs: Long, predicate: (List<String>) -> Boolean): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (predicate(dumpTexts())) return true
+            delay(POLL_INTERVAL_MS)
+        }
+        return false
+    }
+
+    /** Waits until [finder] returns a node from the live screen, or times out. */
+    private suspend fun waitForNode(
+        timeoutMs: Long,
+        finder: (AccessibilityNodeInfo) -> AccessibilityNodeInfo?,
+    ): AccessibilityNodeInfo? {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            val root = rootInActiveWindow
+            if (root != null) {
+                val found = finder(root)
+                if (found != null) return found
+            }
+            delay(POLL_INTERVAL_MS)
+        }
+        return null
+    }
+
+    private fun findEditableNow(keywords: List<String>): AccessibilityNodeInfo? {
+        val root = rootInActiveWindow ?: return null
+        return findEditable(root, keywords)
+    }
+
+    private fun findClickableNow(keywords: List<String>): AccessibilityNodeInfo? {
+        val root = rootInActiveWindow ?: return null
+        return findClickable(root, keywords)
+    }
+
+    /** Best editable field whose hint/label matches one of [keywords] (or any editable if empty). */
+    private fun findEditable(root: AccessibilityNodeInfo, keywords: List<String>): AccessibilityNodeInfo? {
+        val editables = ArrayList<AccessibilityNodeInfo>()
+        collectEditables(root, editables)
+        if (editables.isEmpty()) return null
+        if (keywords.isEmpty()) return editables.firstOrNull()
+        var best: AccessibilityNodeInfo? = null
+        var bestScore = 0
+        for (node in editables) {
+            var score = 0
+            val hint = node.hintText?.toString()?.lowercase().orEmpty()
+            val text = node.text?.toString()?.lowercase().orEmpty()
+            val context = contextText(node).lowercase()
+            for (keyword in keywords) {
+                val kw = keyword.lowercase()
+                if (hint.contains(kw)) score += 3
+                if (text.contains(kw)) score += 2
+                if (context.contains(kw)) score += 1
+            }
+            if (score > bestScore) {
+                bestScore = score
+                best = node
+            }
+        }
+        return best
+    }
+
+    /** Text of the node's parent and siblings — labels usually live next to the field. */
+    private fun contextText(node: AccessibilityNodeInfo): String {
+        val sb = StringBuilder()
+        val parent = node.parent ?: return ""
+        for (i in 0 until parent.childCount) {
+            val sibling = parent.getChild(i) ?: continue
+            sibling.text?.toString()?.let { sb.append(it).append(' ') }
+            sibling.contentDescription?.toString()?.let { sb.append(it).append(' ') }
+        }
+        parent.text?.toString()?.let { sb.append(it).append(' ') }
+        return sb.toString()
+    }
+
+    private fun collectEditables(node: AccessibilityNodeInfo, out: MutableList<AccessibilityNodeInfo>) {
+        if (node.isEditable) out.add(node)
+        for (i in 0 until node.childCount) {
+            node.getChild(i)?.let { collectEditables(it, out) }
+        }
+    }
+
+    /** Clickable node whose text/content-description contains one of [keywords]. */
+    private fun findClickable(root: AccessibilityNodeInfo, keywords: List<String>): AccessibilityNodeInfo? {
+        val clickables = ArrayList<AccessibilityNodeInfo>()
+        collectClickables(root, clickables)
+        for (node in clickables) {
+            val label = (node.text?.toString().orEmpty() + " " +
+                node.contentDescription?.toString().orEmpty()).lowercase()
+            if (keywords.any { label.contains(it.lowercase()) }) return node
+        }
+        return null
+    }
+
+    private fun collectClickables(node: AccessibilityNodeInfo, out: MutableList<AccessibilityNodeInfo>) {
+        if (node.isClickable) out.add(node)
+        for (i in 0 until node.childCount) {
+            node.getChild(i)?.let { collectClickables(it, out) }
+        }
+    }
+
+    private fun setText(node: AccessibilityNodeInfo, value: String): Boolean {
+        val args = Bundle().apply {
+            putCharSequence(
+                AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                value,
+            )
+        }
+        if (node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) return true
+        // Fallback: focus + paste from the clipboard.
+        return try {
+            node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText("eskimo-auto", value))
+            node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun click(node: AccessibilityNodeInfo): Boolean {
+        var current: AccessibilityNodeInfo? = node
+        while (current != null) {
+            if (current.isClickable && current.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                return true
+            }
+            current = current.parent
+        }
+        return false
+    }
+
+    // ------------------------------------------------------------------
+    // Wake lock
+    // ------------------------------------------------------------------
+
+    private fun acquireWakeLock() {
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "EskimoAuto::loop").apply {
+                // 30-minute cap per acquire; re-acquired each loop start.
+                acquire(30L * 60L * 1000L)
+            }
+        } catch (e: Exception) {
+            AppLog.e("Could not acquire wake lock: ${e.message}")
+        }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            wakeLock?.let { if (it.isHeld) it.release() }
+        } catch (_: Exception) {
+        }
+        wakeLock = null
+    }
+}
