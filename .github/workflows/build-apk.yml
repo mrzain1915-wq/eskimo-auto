@@ -19,8 +19,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  ESKIMO_AUTO_VERSION: "1.0.1"
-  ESKIMO_AUTO_APK: "Eskimo-Auto-v1.0.1-Android.apk"
+  ESKIMO_AUTO_VERSION: "1.0.2"
+  ESKIMO_AUTO_APK: "Eskimo-Auto-v1.0.2-Android.apk"
 
 permissions:
   contents: read
@@ -85,7 +85,7 @@ jobs:
           "$build_tools/apksigner" verify --verbose --print-certs "$ESKIMO_AUTO_APK"
           badging="$($build_tools/aapt dump badging "$ESKIMO_AUTO_APK")"
           echo "$badging" | head -1
-          grep -F "package: name='com.eskimo.auto' versionCode='2' versionName='1.0.1-debug'" <<<"$badging"
+          grep -F "package: name='com.eskimo.auto' versionCode='3' versionName='1.0.2-debug'" <<<"$badging"
 
           sha256sum "$ESKIMO_AUTO_APK" > SHA256SUMS-Android.txt
           cat SHA256SUMS-Android.txt
@@ -101,10 +101,10 @@ jobs:
           retention-days: 30
 
   publish-android-release:
-    name: Publish Eskimo Auto v1.0.0 release
+    name: Publish Eskimo Auto v1.0.2 release
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'push' && contains(github.event.head_commit.message, 'Release Eskimo Auto v1.0.0'))
+      (github.event_name == 'push' && contains(github.event.head_commit.message, 'Release Eskimo Auto v1.0.2'))
     needs: [build]
     runs-on: ubuntu-latest
     permissions:
