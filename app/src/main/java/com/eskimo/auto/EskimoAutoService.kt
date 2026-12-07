@@ -22,26 +22,27 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * Accessibility automation for the Eskimo signup loop.
+ * Accessibility automation for the signup loop.
  *
- * Bound ONLY to travel.eskimo.esim (see accessibility_service_config.xml).
- * The user enables it once in Settings > Accessibility > Eskimo Auto.
+ * The app it automates is NOT hardcoded: the target package name comes
+ * from Settings (default travel.eskimo.esim). The user enables the
+ * service once in Settings > Accessibility > Eskimo Auto.
  *
  * What one loop does:
  *   1. Create a fresh temp-mail inbox (TempMail.lol API, key from Settings).
- *   2. Open Eskimo, type the temp address into the email field.
+ *   2. Open the target app, type the temp address into the email field.
  *   3. Type the main account's referral code into the referral field,
  *      so the referral counts to the main account.
  *   4. Submit, wait for the verification-code screen.
  *   5. Read the code from the temp inbox and type it in.
  *   6. Wait for the success screen (account created, trial + eSIM).
- *   7. Wipe Eskimo's app data via root (`pm clear`) and repeat.
+ *   7. Wipe the clear-data app's data via root (`pm clear`) and repeat.
  *
- * IMPORTANT: the loop NEVER deletes the Eskimo account. Eskimo
+ * IMPORTANT: the loop NEVER deletes the account. Eskimo
  * permanently bars a phone from signing up again with a referral/gift
  * code after its account is deleted — deleting would kill the loop.
  *
- * The exact Eskimo signup screens are NOT known yet (no screenshots
+ * The exact signup screens are NOT known yet (no screenshots
  * were available when this was built). All matching is by visible text
  * (case-insensitive "contains"), with generous waits and retries.
  * If a screen does not match, the loop STOPS safely, logs the visible
@@ -50,7 +51,8 @@ import kotlinx.coroutines.withContext
 class EskimoAutoService : AccessibilityService() {
 
     companion object {
-        const val ESKIMO_PACKAGE = "travel.eskimo.esim"
+        /** Fallback if Settings has no target package saved yet. */
+        const val DEFAULT_PACKAGE = "travel.eskimo.esim"
 
         private const val STEP_TIMEOUT_EMAIL_SCREEN_MS = 60_000L
         private const val STEP_TIMEOUT_CODE_SCREEN_MS = 60_000L
@@ -59,6 +61,12 @@ class EskimoAutoService : AccessibilityService() {
         private const val POLL_INTERVAL_MS = 500L
         private const val ACTION_DELAY_MS = 1_000L
     }
+
+    /** Package name of the app the loop opens and automates (from Settings). */
+    private fun targetPackage(): String = Prefs.getTargetPackage(applicationContext)
+
+    /** Package name of the app whose data is cleared between loops (from Settings). */
+    private fun clearPackage(): String = Prefs.getClearPackage(applicationContext)
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var loopJob: kotlinx.coroutines.Job? = null
@@ -97,7 +105,7 @@ class EskimoAutoService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
         // The loop polls rootInActiveWindow directly; events are only used
-        // to know Eskimo is alive and in the foreground. Nothing to do here.
+        // to know the target app is alive and in the foreground. Nothing to do here.
     }
 
     override fun onInterrupt() {
@@ -169,9 +177,9 @@ class EskimoAutoService : AccessibilityService() {
     }
 
     private suspend fun preflight(): Boolean {
-        LoopState.setStep("Checking root, settings, Eskimo…")
+        LoopState.setStep("Checking root, settings, target app…")
         if (!RootHelper.hasRoot()) {
-            AppLog.e("No root access (su failed). The loop needs root to clear Eskimo data between loops. Stopped.")
+            AppLog.e("No root access (su failed). The loop needs root to clear app data between loops. Stopped.")
             return false
         }
         AppLog.i("Root OK.")
@@ -183,9 +191,9 @@ class EskimoAutoService : AccessibilityService() {
             AppLog.e("Referral code is empty. Enter your main account's referral code in Settings first. Stopped.")
             return false
         }
-        val launch = packageManager.getLaunchIntentForPackage(ESKIMO_PACKAGE)
+        val launch = packageManager.getLaunchIntentForPackage(targetPackage())
         if (launch == null) {
-            AppLog.e("Eskimo (travel.eskimo.esim) is not installed. Install it from the Play Store first. Stopped.")
+            AppLog.e("Target app (${targetPackage()}) is not installed. Install it first, or fix the package name in Settings. Stopped.")
             return false
         }
         return true
@@ -212,12 +220,12 @@ class EskimoAutoService : AccessibilityService() {
         }
         AppLog.i("Temp inbox created: ${inbox.address}")
 
-        // 2. Open Eskimo.
-        LoopState.setStep("Opening Eskimo…")
-        val launch = packageManager.getLaunchIntentForPackage(ESKIMO_PACKAGE)
+        // 2. Open the target app.
+        LoopState.setStep("Opening ${targetPackage()}…")
+        val launch = packageManager.getLaunchIntentForPackage(targetPackage())
             ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         if (launch == null) {
-            AppLog.e("Eskimo is no longer installed. Stopped.")
+            AppLog.e("Target app is no longer installed. Stopped.")
             return false
         }
         startActivity(launch)
@@ -313,15 +321,15 @@ class EskimoAutoService : AccessibilityService() {
         return finishLoop()
     }
 
-    /** Wipes Eskimo's app data so the next loop starts fresh. Never deletes the account. */
+    /** Wipes the clear-data app's data so the next loop starts fresh. Never deletes the account. */
     private suspend fun finishLoop(): Boolean {
-        LoopState.setStep("Clearing Eskimo data for the next loop…")
-        val cleared = RootHelper.clearEskimoData()
+        LoopState.setStep("Clearing ${clearPackage()} data for the next loop…")
+        val cleared = RootHelper.clearAppData(clearPackage())
         if (!cleared) {
-            AppLog.e("Could not clear Eskimo data (pm clear failed). Stopping so the next loop does not run on a dirty state.")
+            AppLog.e("Could not clear ${clearPackage()} data (pm clear failed). Stopping so the next loop does not run on a dirty state.")
             return false
         }
-        AppLog.i("Eskimo data cleared. Next loop will start fresh.")
+        AppLog.i("${clearPackage()} data cleared. Next loop will start fresh.")
         return true
     }
 

@@ -8,15 +8,15 @@ import java.util.concurrent.TimeUnit
  * Root shell helpers. Everything goes through `su -c ...` at runtime;
  * no root framework, no Magisk module, no system modification.
  *
- * The loop needs root for exactly one thing: wiping Eskimo's app data
- * between loops (`pm clear travel.eskimo.esim`) so the next loop starts
- * from a fresh signup screen. It NEVER deletes the Eskimo account:
+ * The loop needs root for exactly one thing: wiping an app's data
+ * between loops (`pm clear <package>`) so the next loop starts from a
+ * fresh signup screen. Which package gets cleared is typed in by the
+ * user in Settings (default: Eskimo). It NEVER deletes the account:
  * Eskimo permanently bars a phone from signing up again with a
  * referral/gift code after its account is deleted, so account deletion
  * would kill the referral loop.
  */
 object RootHelper {
-    const val ESKIMO_PACKAGE = "travel.eskimo.esim"
 
     private data class ShellResult(val exitCode: Int, val output: String)
 
@@ -50,12 +50,13 @@ object RootHelper {
     }
 
     /**
-     * Wipes Eskimo's app data (fresh signup screen next launch).
+     * Wipes an app's data (fresh signup screen next launch).
      * Returns true only when `pm clear` reports Success.
+     * The package name comes from Settings — never hardcoded here.
      */
-    suspend fun clearEskimoData(): Boolean = withContext(Dispatchers.IO) {
+    suspend fun clearAppData(packageName: String): Boolean = withContext(Dispatchers.IO) {
         return@withContext try {
-            val result = runShell("pm clear $ESKIMO_PACKAGE", 30_000L)
+            val result = runShell("pm clear $packageName", 30_000L)
             val ok = result.exitCode == 0 &&
                 result.output.contains("Success", ignoreCase = true)
             if (!ok) {

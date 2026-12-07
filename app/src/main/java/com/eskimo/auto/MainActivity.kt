@@ -92,8 +92,8 @@ private fun isAccessibilityEnabled(context: Context): Boolean {
     return services.split(":").any { it == serviceId }
 }
 
-private fun isEskimoInstalled(context: Context): Boolean =
-    context.packageManager.getLaunchIntentForPackage(EskimoAutoService.ESKIMO_PACKAGE) != null
+private fun isPackageInstalled(context: Context, packageName: String): Boolean =
+    context.packageManager.getLaunchIntentForPackage(packageName) != null
 
 private fun sendLoopCommand(context: Context, action: String) {
     context.sendBroadcast(Intent(action).setPackage(context.packageName))
@@ -108,14 +108,16 @@ fun EskimoAutoScreen() {
 
     var apiKey by remember { mutableStateOf(Prefs.getApiKey(context)) }
     var referralCode by remember { mutableStateOf(Prefs.getReferralCode(context)) }
+    var targetPackage by remember { mutableStateOf(Prefs.getTargetPackage(context)) }
+    var clearPackage by remember { mutableStateOf(Prefs.getClearPackage(context)) }
     var accessibilityOn by remember { mutableStateOf(false) }
     var rootOk by remember { mutableStateOf<Boolean?>(null) }
-    var eskimoInstalled by remember { mutableStateOf(false) }
+    var targetInstalled by remember { mutableStateOf(false) }
     var testingMail by remember { mutableStateOf(false) }
 
     fun refreshChecks() {
         accessibilityOn = isAccessibilityEnabled(context)
-        eskimoInstalled = isEskimoInstalled(context)
+        targetInstalled = isPackageInstalled(context, targetPackage.trim().ifBlank { Prefs.DEFAULT_TARGET_PACKAGE })
         scope.launch {
             rootOk = withContext(Dispatchers.IO) { RootHelper.hasRoot() }
         }
@@ -231,14 +233,14 @@ fun EskimoAutoScreen() {
                     onAction = {},
                 )
                 CheckRow(
-                    label = "Eskimo app installed",
-                    ok = eskimoInstalled,
+                    label = "Target app installed ($targetPackage)",
+                    ok = targetInstalled,
                     actionLabel = null,
                     onAction = {},
                 )
                 if (rootOk == false) {
                     Text(
-                        text = "Root check failed — the loop needs root to clear Eskimo data between loops.",
+                        text = "Root check failed — the loop needs root to clear app data between loops.",
                         color = Color(0xFFE53935),
                         fontSize = 13.sp,
                     )
@@ -268,14 +270,49 @@ fun EskimoAutoScreen() {
                     singleLine = true,
                 )
                 Spacer(modifier = Modifier.height(8.dp))
+                TextField(
+                    value = targetPackage,
+                    onValueChange = { targetPackage = it },
+                    label = { Text("App package to run (target)") },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                TextField(
+                    value = clearPackage,
+                    onValueChange = { clearPackage = it },
+                    label = { Text("App package whose data is cleared each loop") },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                )
+                Spacer(modifier = Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(onClick = {
                         Prefs.setApiKey(context, apiKey)
                         Prefs.setReferralCode(context, referralCode)
+                        Prefs.setTargetPackage(context, targetPackage)
+                        Prefs.setClearPackage(context, clearPackage)
+                        refreshChecks()
                         AppLog.i("Settings saved.")
                     }) {
                         Text("Save settings")
                     }
+                    OutlinedButton(
+                        onClick = {
+                            val pkg = targetPackage.trim().ifBlank { Prefs.DEFAULT_TARGET_PACKAGE }
+                            val launch = context.packageManager.getLaunchIntentForPackage(pkg)
+                            if (launch != null) {
+                                context.startActivity(launch)
+                                AppLog.i("Opened $pkg.")
+                            } else {
+                                AppLog.e("$pkg is not installed.")
+                            }
+                        },
+                    ) {
+                        Text("Open target app")
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
                         onClick = {
                             testingMail = true
@@ -312,10 +349,10 @@ fun EskimoAutoScreen() {
             colors = CardDefaults.cardColors(containerColor = Color(0xFFFFF3E0)),
         ) {
             Text(
-                text = "Note: the loop only clears Eskimo's app data between rounds. " +
-                    "It never deletes the Eskimo account — deleting an account " +
+                text = "Note: the loop only clears the clear-data app's data between rounds. " +
+                    "It never deletes the account — deleting an Eskimo account " +
                     "permanently bars that phone from signing up again with a " +
-                    "referral code. If Eskimo changes its signup screens, the " +
+                    "referral code. If the target app changes its signup screens, the " +
                     "loop stops safely and the log shows what it saw.",
                 fontSize = 13.sp,
                 modifier = Modifier.padding(12.dp),
