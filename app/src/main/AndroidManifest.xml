@@ -8,10 +8,15 @@
     <!-- Keep the CPU awake while the loop runs. -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
-    <!-- Android 11+ package visibility: without this, launching Eskimo
-         by package name and checking it is installed silently fail. -->
+    <!-- Android 11+ package visibility: the target package is typed in
+         by the user, so this declares all launchable apps instead of one
+         fixed package — without it, launching the target app by package
+         name and checking it is installed silently fail. -->
     <queries>
-        <package android:name="travel.eskimo.esim" />
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
     </queries>
 
     <application
@@ -31,10 +36,10 @@
             </intent-filter>
         </activity>
 
-        <!-- Accessibility automation for the Eskimo signup flow.
-             Bound ONLY to travel.eskimo.esim (see res/xml/
-             accessibility_service_config.xml). The user enables it in
-             Settings > Accessibility > Eskimo Auto. -->
+        <!-- Accessibility automation for the signup flow. The target app
+             is typed in by the user in Settings (see res/xml/
+             accessibility_service_config.xml — no fixed packageNames).
+             The user enables it in Settings > Accessibility > Eskimo Auto. -->
         <service
             android:name=".EskimoAutoService"
             android:exported="false"
