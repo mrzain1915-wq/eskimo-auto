@@ -61,7 +61,7 @@ class GuerrillaMailProvider(
  * The providers the app can use, in fallback order.
  *
  * Checked 2026-12-09 and NOT added — none offers a keyless API:
- * - tempmail.cloud: its web API is account-based (/api/users/*) and the
+ * - tempmail.cloud: its web API is account-based (/api/users/...) and the
  *   anonymous mailbox-create call could not be used from this build
  *   environment (request denied by policy — not retried, not worked
  *   around). Do not add it back without a verified keyless create call.

@@ -30,6 +30,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.MaterialTheme
@@ -125,6 +126,7 @@ private fun sendLoopCommand(context: Context, action: String) {
     context.sendBroadcast(Intent(action).setPackage(context.packageName))
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun EskimoAutoScreen() {
     val context = LocalContext.current
@@ -414,7 +416,12 @@ fun EskimoAutoScreen() {
                             expanded = providerMenuOpen,
                             onDismissRequest = { providerMenuOpen = false },
                         ) {
-                            TempMailProviders.all.forEach { provider ->
+                            // A plain for loop (not forEach): the content lambda of
+                            // ExposedDropdownMenu is @Composable, but a forEach
+                            // lambda is not — calling DropdownMenuItem inside it
+                            // fails with "@Composable invocations can only happen
+                            // from the context of a @Composable function".
+                            for (provider in TempMailProviders.all) {
                                 DropdownMenuItem(
                                     text = { Text(provider.displayName) },
                                     onClick = {
