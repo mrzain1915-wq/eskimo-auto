@@ -6,7 +6,7 @@ main account's referral code, reads the verification code from the temp
 inbox, and clears Eskimo's app data so the next loop starts fresh.
 
 - Package: `com.eskimo.auto`
-- Version: 1.0.0 (versionCode 1)
+- Version: 1.1.0 (versionCode 4)
 - minSdk 26, targetSdk 34, Kotlin + Jetpack Compose
 - Pinned debug signing key: `app/debug.keystore` (standard debug
   credentials), SHA-256
@@ -16,19 +16,26 @@ inbox, and clears Eskimo's app data so the next loop starts fresh.
 
 ## How the loop works
 
-1. **TempMail.lol API v2** (`https://api.tempmail.lol/v2`): `POST /inbox/create`
-   with `Authorization: Bearer <API_KEY>` returns `{address, token}`.
-   `GET /inbox?token=...` returns the emails. Inboxes expire 30 min
-   after the last check, hard limit 1 hour (free tier). Since 26 Nov 2026
-   an account/API key is required even on the free tier. If TempMail
-   demands a captcha, the app logs it explicitly instead of failing
-   silently.
+1. **Temp mail, keyless, multi-provider** (`TempMailProvider` /
+   `TempMailRouter`): Guerrilla Mail (`https://api.guerrillamail.com`)
+   is the default — one GET creates an inbox, the inbox list already
+   carries the full mail body, mail is kept 1 hour. If the selected
+   provider fails to create an inbox, the router automatically tries
+   the next provider and logs it; if no verification code arrives, the
+   loop switches to the next provider and retries. No account, no
+   signup, no API key for any provider.
+   Checked 2026-12-09 and NOT added: tempmail.cloud (account-based
+   API; anonymous create could not be used from the build
+   environment), tmaily.com (inbox endpoint returns 403 behind
+   Cloudflare Turnstile), unlimitmail.com (documented API needs a
+   login; keyless web flow needs an obfuscated proof-of-work guard).
 2. **AccessibilityService** (`EskimoAutoService`, bound only to
    `travel.eskimo.esim`) matches Eskimo's signup screens by visible
    text — email field, referral field, verification-code field, and
    Continue/Verify buttons. No view IDs are guessed.
 3. **Root** (`su -c pm clear travel.eskimo.esim`) wipes Eskimo's app
-   data between loops.
+   data between loops. One run stops by itself after the account-count
+   target (default 5, set in Settings; 0 = unlimited).
 
 ## What it does NOT do
 
@@ -41,13 +48,17 @@ inbox, and clears Eskimo's app data so the next loop starts fresh.
 ## Setup (on the phone)
 
 1. Install the APK.
-2. In the app's Settings, enter the **TempMail.lol API key** and your
-   **main account's referral code**. Both are stored only in the app's
-   SharedPreferences on the phone — never in the code.
+2. In the app's Settings, enter your **main account's referral code**.
+   It is stored only in the app's SharedPreferences on the phone —
+   never in the code. (No API key: the temp-mail providers are all
+   keyless. The old tempmail.lol API-key setting was removed in
+   v1.1.0.) The account count defaults to 5 per run; the provider
+   defaults to Guerrilla Mail.
 3. Enable the Accessibility service: Settings > Accessibility >
    Eskimo Auto. (The app's checklist shows whether it is on.)
-4. Press **Test TempMail** to check the API key creates an inbox.
-5. Press **START LOOP** and leave the phone alone.
+4. Press **Test TempMail** to check an inbox can be created.
+5. Press **START** and leave the phone alone. The run stops by itself
+   after the account-count target; press **STOP** any time to stop it.
 
 ## If the loop stops
 
@@ -60,10 +71,11 @@ then be matched exactly.
 ## Build
 
 GitHub Actions (`.github/workflows/build-apk.yml`): runs the unit tests
-(`TempMailClientTest`, `CodeExtractorTest` — MockWebServer, no real key),
-builds the debug APK, verifies package/signature/version with
-`apksigner`/`aapt`, and uploads the verified APK as an artifact.
-A `workflow_dispatch` run (or a push with "Release Eskimo Auto v1.0.0"
+(`TempMailClientTest`, `TempMailRouterTest`, `CodeExtractorTest` —
+MockWebServer, no real key), builds the debug APK, verifies
+package/signature/version with `apksigner`/`aapt`, and uploads the
+verified APK as an artifact.
+A `workflow_dispatch` run (or a push with "Release Eskimo Auto v1.1.0"
 in the message) also publishes a GitHub release.
 
 ## Known limits
