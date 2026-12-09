@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
 import android.view.WindowManager
@@ -22,15 +23,21 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExposedDropdownMenuBox
+import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextField
+import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -39,11 +46,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
@@ -51,11 +60,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * Eskimo Auto — main screen.
+ * Eskimo Auto — main screen (v1.1.0).
  *
- * Big Start/Stop button, setup checklist, Settings (TempMail API key +
- * main account referral code, typed in by the user), a "Test TempMail"
- * button, and the live scrolling log.
+ * Easy by design: one screen, one big Start/Stop button, sensible
+ * defaults (Guerrilla Mail, travel.eskimo.esim, 5 accounts per run).
+ * The referral code is the one thing John enters once, in Settings —
+ * everything else is tucked away there too.
  *
  * The loop itself runs in EskimoAutoService (Accessibility). This screen
  * only starts/stops it (via broadcast) and shows what it is doing.
@@ -69,12 +79,29 @@ class MainActivity : ComponentActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         AppLog.init(applicationContext)
         setContent {
-            MaterialTheme {
+            MaterialTheme(colorScheme = EskimoAutoColors) {
                 EskimoAutoScreen()
             }
         }
     }
 }
+
+/** John's Telegram channel — shown as a Join card on the main screen. */
+private const val TELEGRAM_CHANNEL_URL = "https://t.me/wolfesim"
+
+/** Dark professional theme: near-black background, dark cards, green accent. */
+private val EskimoAutoColors = darkColorScheme(
+    primary = Color(0xFF3FB950),
+    secondary = Color(0xFF58A6FF),
+    background = Color(0xFF0D1117),
+    surface = Color(0xFF161B22),
+    surfaceVariant = Color(0xFF21262D),
+    onBackground = Color(0xFFE6EDF3),
+    onSurface = Color(0xFFE6EDF3),
+    onPrimary = Color(0xFF0D1117),
+    error = Color(0xFFF85149),
+    outline = Color(0xFF30363D),
+)
 
 private fun isAccessibilityEnabled(context: Context): Boolean {
     val enabled = Settings.Secure.getInt(
@@ -108,6 +135,12 @@ fun EskimoAutoScreen() {
     var referralCode by remember { mutableStateOf(Prefs.getReferralCode(context)) }
     var targetPackage by remember { mutableStateOf(Prefs.getTargetPackage(context)) }
     var clearPackage by remember { mutableStateOf(Prefs.getClearPackage(context)) }
+    var providerId by remember { mutableStateOf(Prefs.getProviderId(context)) }
+    var accountCount by remember {
+        mutableStateOf(Prefs.getAccountCount(context).toString())
+    }
+    var settingsOpen by remember { mutableStateOf(false) }
+    var providerMenuOpen by remember { mutableStateOf(false) }
     var accessibilityOn by remember { mutableStateOf(false) }
     var rootOk by remember { mutableStateOf<Boolean?>(null) }
     var targetInstalled by remember { mutableStateOf(false) }
@@ -130,6 +163,13 @@ fun EskimoAutoScreen() {
         }
     }
 
+    val target = status.targetAccounts
+    val counterText = if (target > 0) {
+        "${status.runAccounts} / $target"
+    } else {
+        "${status.runAccounts}"
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -137,42 +177,122 @@ fun EskimoAutoScreen() {
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        // Header
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "Eskimo Auto",
+                fontSize = 26.sp,
+                fontWeight = FontWeight.Bold,
+            )
+            Text(
+                text = "v1.1.0",
+                fontSize = 13.sp,
+                color = Color(0xFF8B949E),
+            )
+        }
         Text(
-            text = "Eskimo Auto",
-            fontSize = 26.sp,
-            fontWeight = FontWeight.Bold,
-        )
-        Text(
-            text = "Starts the Eskimo signup loop and leaves it running: " +
-                "new temp-mail account + your referral code each round. " +
-                "You only press Start.",
+            text = "Creates Eskimo accounts with your referral code — " +
+                "fresh temp-mail each round. You only press Start.",
             fontSize = 14.sp,
-            color = Color.DarkGray,
+            color = Color(0xFF8B949E),
         )
+
+        // Telegram channel — John's own channel (replaces AutoTask's popup).
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            colors = CardDefaults.cardColors(containerColor = Color(0xFF1F6FEB)),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(12.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Join our Telegram channel",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 16.sp,
+                        color = Color.White,
+                    )
+                    Text(
+                        text = "Updates, tips and new versions — t.me/wolfesim",
+                        fontSize = 13.sp,
+                        color = Color(0xFFD6E4FF),
+                    )
+                }
+                Button(
+                    onClick = {
+                        context.startActivity(
+                            Intent(Intent.ACTION_VIEW, Uri.parse(TELEGRAM_CHANNEL_URL)),
+                        )
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color.White,
+                        contentColor = Color(0xFF1F6FEB),
+                    ),
+                ) {
+                    Text("Join", fontWeight = FontWeight.Bold)
+                }
+            }
+        }
 
         // Status card
         Card(
             modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(
-                containerColor = if (status.running) Color(0xFFE8F5E9) else Color(0xFFF5F5F5),
-            ),
+            colors = CardDefaults.cardColors(containerColor = Color(0xFF161B22)),
         ) {
-            Column(modifier = Modifier.padding(12.dp)) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = if (status.running) "●" else "○",
+                        color = if (status.running) Color(0xFF3FB950) else Color(0xFF8B949E),
+                        fontSize = 18.sp,
+                    )
+                    Text(
+                        text = if (status.running) "  RUNNING" else "  IDLE",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 16.sp,
+                    )
+                }
+                Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = if (status.running) "● RUNNING" else "○ STOPPED",
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 16.sp,
+                    text = "Accounts created",
+                    fontSize = 13.sp,
+                    color = Color(0xFF8B949E),
                 )
-                Text(text = "Step: ${status.currentStep}")
-                Text(text = "Loops completed: ${status.loopsDone}")
+                Text(
+                    text = counterText,
+                    fontSize = 36.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(text = "Step: ${status.currentStep}", fontSize = 14.sp)
+                Text(
+                    text = "Temp mail: ${status.currentProvider.ifBlank { "—" }}",
+                    fontSize = 14.sp,
+                    color = Color(0xFF8B949E),
+                )
+                Text(
+                    text = "Referral: ${referralCode.ifBlank { "not set — add it in Settings" }}",
+                    fontSize = 14.sp,
+                    color = Color(0xFF8B949E),
+                )
                 Text(
                     text = if (status.serviceConnected) "Accessibility service: connected"
                     else "Accessibility service: NOT connected",
+                    fontSize = 14.sp,
+                    color = if (status.serviceConnected) Color(0xFF3FB950) else Color(0xFFF85149),
                 )
             }
         }
 
-        // Start / Stop
+        // Start / Stop — the one big button.
         Button(
             onClick = {
                 if (status.running) {
@@ -188,14 +308,15 @@ fun EskimoAutoScreen() {
             },
             modifier = Modifier
                 .fillMaxWidth()
-                .height(56.dp),
+                .height(64.dp),
             colors = ButtonDefaults.buttonColors(
-                containerColor = if (status.running) Color(0xFFE53935) else Color(0xFF2E9E5B),
+                containerColor = if (status.running) Color(0xFFDA3633) else Color(0xFF2E9E5B),
+                contentColor = Color.White,
             ),
         ) {
             Text(
-                text = if (status.running) "STOP LOOP" else "START LOOP",
-                fontSize = 18.sp,
+                text = if (status.running) "STOP" else "START",
+                fontSize = 20.sp,
                 fontWeight = FontWeight.Bold,
             )
         }
@@ -203,7 +324,7 @@ fun EskimoAutoScreen() {
         // Checklist
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(12.dp)) {
-                Text(text = "Setup checklist", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                Text(text = "Ready to run", fontWeight = FontWeight.Bold, fontSize = 16.sp)
                 CheckRow(
                     label = "Accessibility service ON",
                     ok = accessibilityOn,
@@ -225,7 +346,7 @@ fun EskimoAutoScreen() {
                     onAction = {},
                 )
                 CheckRow(
-                    label = "Target app installed ($targetPackage)",
+                    label = "Eskimo installed",
                     ok = targetInstalled,
                     actionLabel = null,
                     onAction = {},
@@ -233,102 +354,165 @@ fun EskimoAutoScreen() {
                 if (rootOk == false) {
                     Text(
                         text = "Root check failed — the loop needs root to clear app data between loops.",
-                        color = Color(0xFFE53935),
+                        color = Color(0xFFF85149),
                         fontSize = 13.sp,
                     )
                 }
             }
         }
 
-        // Settings
+        // Settings — tucked away behind one tap.
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(12.dp)) {
-                Text(text = "Settings", fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                Spacer(modifier = Modifier.height(8.dp))
-                TextField(
-                    value = referralCode,
-                    onValueChange = { referralCode = it },
-                    label = { Text("Your main account referral code") },
+                Row(
                     modifier = Modifier.fillMaxWidth(),
-                    singleLine = true,
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                TextField(
-                    value = targetPackage,
-                    onValueChange = { targetPackage = it },
-                    label = { Text("App package to run (target)") },
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = true,
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                TextField(
-                    value = clearPackage,
-                    onValueChange = { clearPackage = it },
-                    label = { Text("App package whose data is cleared each loop") },
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = true,
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = {
-                        Prefs.setReferralCode(context, referralCode)
-                        Prefs.setTargetPackage(context, targetPackage)
-                        Prefs.setClearPackage(context, clearPackage)
-                        refreshChecks()
-                        AppLog.i("Settings saved.")
-                    }) {
-                        Text("Save settings")
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            val pkg = targetPackage.trim().ifBlank { Prefs.DEFAULT_TARGET_PACKAGE }
-                            val launch = context.packageManager.getLaunchIntentForPackage(pkg)
-                            if (launch != null) {
-                                context.startActivity(launch)
-                                AppLog.i("Opened $pkg.")
-                            } else {
-                                AppLog.e("$pkg is not installed.")
-                            }
-                        },
-                    ) {
-                        Text("Open target app")
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(text = "Settings", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                    OutlinedButton(onClick = { settingsOpen = !settingsOpen }) {
+                        Text(if (settingsOpen) "Hide" else "Show")
                     }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(
-                        onClick = {
-                            testingMail = true
-                            scope.launch {
-                                val result = withContext(Dispatchers.IO) {
-                                    runCatching {
-                                        TempMailClient().createInbox()
+                if (settingsOpen) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    TextField(
+                        value = referralCode,
+                        onValueChange = { referralCode = it },
+                        label = { Text("Your main account referral code") },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    TextField(
+                        value = accountCount,
+                        onValueChange = { accountCount = it.filter { c -> c.isDigit() } },
+                        label = { Text("Accounts per run (0 = unlimited)") },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    ExposedDropdownMenuBox(
+                        expanded = providerMenuOpen,
+                        onExpandedChange = { providerMenuOpen = it },
+                    ) {
+                        TextField(
+                            value = TempMailProviders.byId(providerId).displayName,
+                            onValueChange = {},
+                            readOnly = true,
+                            label = { Text("Temp-mail provider") },
+                            trailingIcon = {
+                                ExposedDropdownMenuDefaults.TrailingIcon(expanded = providerMenuOpen)
+                            },
+                            colors = ExposedDropdownMenuDefaults.textFieldColors(),
+                            modifier = Modifier
+                                .menuAnchor(MenuAnchorType.PrimaryNotEditable)
+                                .fillMaxWidth(),
+                        )
+                        ExposedDropdownMenu(
+                            expanded = providerMenuOpen,
+                            onDismissRequest = { providerMenuOpen = false },
+                        ) {
+                            TempMailProviders.all.forEach { provider ->
+                                DropdownMenuItem(
+                                    text = { Text(provider.displayName) },
+                                    onClick = {
+                                        providerId = provider.id
+                                        providerMenuOpen = false
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        text = "Guerrilla Mail is the provider for now — other temp-mail " +
+                            "services were checked and none offers a keyless API yet. " +
+                            "If one fails, the loop automatically tries the next.",
+                        fontSize = 12.sp,
+                        color = Color(0xFF8B949E),
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    TextField(
+                        value = targetPackage,
+                        onValueChange = { targetPackage = it },
+                        label = { Text("App package to run (target)") },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    TextField(
+                        value = clearPackage,
+                        onValueChange = { clearPackage = it },
+                        label = { Text("App package whose data is cleared each loop") },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = {
+                            Prefs.setReferralCode(context, referralCode)
+                            Prefs.setTargetPackage(context, targetPackage)
+                            Prefs.setClearPackage(context, clearPackage)
+                            Prefs.setProviderId(context, providerId)
+                            Prefs.setAccountCount(
+                                context,
+                                accountCount.toIntOrNull() ?: Prefs.DEFAULT_ACCOUNT_COUNT,
+                            )
+                            refreshChecks()
+                            AppLog.i("Settings saved.")
+                        }) {
+                            Text("Save settings")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                val pkg = targetPackage.trim().ifBlank { Prefs.DEFAULT_TARGET_PACKAGE }
+                                val launch = context.packageManager.getLaunchIntentForPackage(pkg)
+                                if (launch != null) {
+                                    context.startActivity(launch)
+                                    AppLog.i("Opened $pkg.")
+                                } else {
+                                    AppLog.e("$pkg is not installed.")
+                                }
+                            },
+                        ) {
+                            Text("Open target app")
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                testingMail = true
+                                scope.launch {
+                                    val result = withContext(Dispatchers.IO) {
+                                        runCatching {
+                                            TempMailRouter().createInbox(providerId)
+                                        }
+                                    }
+                                    testingMail = false
+                                    result.onSuccess { active ->
+                                        AppLog.i(
+                                            "TempMail test OK — ${active.provider.displayName}: " +
+                                                active.inbox.address,
+                                        )
+                                    }.onFailure { e ->
+                                        AppLog.e("TempMail test failed: ${e.message}")
                                     }
                                 }
-                                testingMail = false
-                                result.onSuccess { inbox ->
-                                    AppLog.i("TempMail test OK — inbox created: ${inbox.address}")
-                                }.onFailure { e ->
-                                    AppLog.e("TempMail test failed: ${e.message}")
-                                }
-                            }
-                        },
-                        enabled = !testingMail,
-                    ) {
-                        Text(if (testingMail) "Testing…" else "Test TempMail")
+                            },
+                            enabled = !testingMail,
+                        ) {
+                            Text(if (testingMail) "Testing…" else "Test TempMail")
+                        }
                     }
                 }
-                Text(
-                    text = "Temp mail is Guerrilla Mail — no account, no signup, no key needed. A fresh inbox is created each loop.",
-                    fontSize = 12.sp,
-                    color = Color.DarkGray,
-                )
             }
         }
 
         // Warning
         Card(
             modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(containerColor = Color(0xFFFFF3E0)),
+            colors = CardDefaults.cardColors(containerColor = Color(0xFF2D1F0E)),
         ) {
             Text(
                 text = "Note: the loop only clears the clear-data app's data between rounds. " +
@@ -345,6 +529,7 @@ fun EskimoAutoScreen() {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(text = "Log", fontWeight = FontWeight.Bold, fontSize = 16.sp)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -384,7 +569,13 @@ fun EskimoAutoScreen() {
         Text(
             text = "Log file: ${AppLog.logFilePath() ?: "not ready yet"}",
             fontSize = 11.sp,
-            color = Color.DarkGray,
+            color = Color(0xFF8B949E),
+        )
+        Text(
+            text = "Eskimo Auto v1.1.0 — no account, no key, no masking. " +
+                "Only clears app data between loops.",
+            fontSize = 11.sp,
+            color = Color(0xFF8B949E),
         )
         Spacer(modifier = Modifier.height(16.dp))
     }
@@ -402,6 +593,7 @@ private fun CheckRow(
             .fillMaxWidth()
             .padding(vertical = 4.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(text = (if (ok) "✓ " else "✗ ") + label)
         if (actionLabel != null) {

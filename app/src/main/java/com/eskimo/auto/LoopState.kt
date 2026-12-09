@@ -23,6 +23,12 @@ object LoopState {
         val serviceConnected: Boolean = false,
         val loopsDone: Int = 0,
         val currentStep: String = "Idle",
+        /** Accounts this run should create (0 = no limit). */
+        val targetAccounts: Int = 0,
+        /** Accounts created so far in this run. */
+        val runAccounts: Int = 0,
+        /** Display name of the temp-mail provider used by the current loop. */
+        val currentProvider: String = "",
     )
 
     private val _status = MutableStateFlow(Status())
@@ -40,4 +46,14 @@ object LoopState {
         update { it.copy(serviceConnected = connected) }
 
     fun incrementLoops() = update { it.copy(loopsDone = it.loopsDone + 1) }
+
+    /** Fresh run: reset the per-run counter and target, clear the provider. */
+    fun resetRun(targetAccounts: Int) = update {
+        it.copy(runAccounts = 0, targetAccounts = targetAccounts, currentProvider = "")
+    }
+
+    fun incrementRunAccounts() = update { it.copy(runAccounts = it.runAccounts + 1) }
+
+    fun setCurrentProvider(provider: String) =
+        update { it.copy(currentProvider = provider) }
 }

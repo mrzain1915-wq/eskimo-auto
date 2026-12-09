@@ -29,18 +29,24 @@ import kotlinx.coroutines.withContext
  * service once in Settings > Accessibility > Eskimo Auto.
  *
  * What one loop does:
- *   1. Create a fresh temp-mail inbox (TempMail.lol API, key from Settings).
+ *   1. Create a fresh temp-mail inbox (keyless provider — Guerrilla Mail
+ *      by default; see TempMailProviders — with automatic fallback to
+ *      the next provider when creation fails).
  *   2. Open the target app, type the temp address into the email field.
  *   3. Type the main account's referral code into the referral field,
  *      so the referral counts to the main account.
  *   4. Submit, wait for the verification-code screen.
  *   5. Read the code from the temp inbox and type it in.
  *   6. Wait for the success screen (account created, trial + eSIM).
- *   7. Wipe the clear-data app's data via root (`pm clear`) and repeat.
+ *   7. Wipe the clear-data app's data via root (`pm clear`) and repeat,
+ *      until the account-count target is reached (default 5 per run).
  *
  * IMPORTANT: the loop NEVER deletes the account. Eskimo
  * permanently bars a phone from signing up again with a referral/gift
  * code after its account is deleted — deleting would kill the loop.
+ * The only reset between loops is root `pm clear`. There is no masker
+ * step: no device identifier is read, compared or changed, and no other
+ * app is launched for masking.
  *
  * The exact signup screens are NOT known yet (no screenshots
  * were available when this was built). All matching is by visible text
@@ -72,7 +78,23 @@ class EskimoAutoService : AccessibilityService() {
     private var loopJob: kotlinx.coroutines.Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
-    private val tempMail = TempMailClient()
+    /** Multi-provider temp mail with automatic fallback (see TempMailRouter). */
+    private val tempMailRouter = TempMailRouter()
+
+    /** Provider the next loop tries first; rotates on OTP timeout. */
+    private var preferredProviderId: String = TempMailProviders.DEFAULT_ID
+
+    /** Outcome of one loop iteration. */
+    private sealed interface LoopResult {
+        /** Account created — count it and continue. */
+        object Done : LoopResult
+
+        /** Stop the whole run. */
+        object Stop : LoopResult
+
+        /** No code from this provider — clear data and retry with the next provider. */
+        object RetryNextProvider : LoopResult
+    }
 
     private val commandReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -144,20 +166,47 @@ class EskimoAutoService : AccessibilityService() {
                     Prefs.setLoopWanted(applicationContext, false)
                     return@launch
                 }
+                val target = Prefs.getAccountCount(applicationContext)
+                preferredProviderId = Prefs.getProviderId(applicationContext)
+                LoopState.resetRun(target)
+                AppLog.i(
+                    if (target > 0) "Run target: $target accounts. Starting with ${TempMailProviders.byId(preferredProviderId).displayName}."
+                    else "Run target: unlimited — looping until Stop is pressed.",
+                )
                 AppLog.i("Loop started. Leave the phone alone — it runs by itself.")
                 while (isActive && Prefs.isLoopWanted(applicationContext)) {
-                    val ok = runOneLoop()
-                    if (!ok) {
-                        AppLog.e("Loop stopped: a step failed. See the log above.")
+                    if (target > 0 && LoopState.status.value.runAccounts >= target) {
+                        AppLog.i("Target reached: $target accounts created. Stopping.")
                         Prefs.setLoopWanted(applicationContext, false)
                         break
                     }
-                    val done = Prefs.getLoopsDone(applicationContext) + 1
-                    Prefs.setLoopsDone(applicationContext, done)
-                    LoopState.incrementLoops()
-                    LoopState.setStep("Loop $done done — resting 2s")
-                    AppLog.i("Loop $done done. Referral counted, account created.")
-                    delay(2_000L)
+                    when (runOneLoop()) {
+                        LoopResult.Done -> {
+                            val done = Prefs.getLoopsDone(applicationContext) + 1
+                            Prefs.setLoopsDone(applicationContext, done)
+                            LoopState.incrementLoops()
+                            LoopState.incrementRunAccounts()
+                            LoopState.setStep("Loop $done done — resting 2s")
+                            AppLog.i("Loop $done done. Referral counted, account created.")
+                            delay(2_000L)
+                        }
+                        LoopResult.RetryNextProvider -> {
+                            // The signup never got its code, so nothing was
+                            // verified: wipe and retry the loop with the
+                            // next provider instead of stopping the run.
+                            if (!finishLoop()) {
+                                AppLog.e("Loop stopped: could not clear data before retrying.")
+                                Prefs.setLoopWanted(applicationContext, false)
+                                break
+                            }
+                            delay(2_000L)
+                        }
+                        LoopResult.Stop -> {
+                            AppLog.e("Loop stopped: a step failed. See the log above.")
+                            Prefs.setLoopWanted(applicationContext, false)
+                            break
+                        }
+                    }
                 }
             } finally {
                 releaseWakeLock()
@@ -199,19 +248,21 @@ class EskimoAutoService : AccessibilityService() {
     // One loop iteration
     // ------------------------------------------------------------------
 
-    /** Returns true when a full account was created, false to stop looping. */
-    private suspend fun runOneLoop(): Boolean {
-        // 1. Fresh temp inbox.
+    /** Runs one loop iteration. */
+    private suspend fun runOneLoop(): LoopResult {
+        // 1. Fresh temp inbox (automatic provider fallback).
         LoopState.setStep("Creating temp inbox…")
-        val inbox = try {
+        val activeInbox = try {
             withContext(Dispatchers.IO) {
-                tempMail.createInbox()
+                tempMailRouter.createInbox(preferredProviderId)
             }
         } catch (e: Exception) {
-            AppLog.e("Could not create temp inbox: ${e.message}")
-            return false
+            AppLog.e("Could not create a temp inbox with any provider: ${e.message}")
+            return LoopResult.Stop
         }
-        AppLog.i("Temp inbox created: ${inbox.address}")
+        val provider = activeInbox.provider
+        val inbox = activeInbox.inbox
+        LoopState.setCurrentProvider(provider.displayName)
 
         // 2. Open the target app.
         LoopState.setStep("Opening ${targetPackage()}…")
@@ -219,7 +270,7 @@ class EskimoAutoService : AccessibilityService() {
             ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         if (launch == null) {
             AppLog.e("Target app is no longer installed. Stopped.")
-            return false
+            return LoopResult.Stop
         }
         startActivity(launch)
         delay(2_000L)
@@ -231,12 +282,12 @@ class EskimoAutoService : AccessibilityService() {
         }
         if (emailNode == null) {
             logScreenDump("email screen")
-            return false
+            return LoopResult.Stop
         }
         LoopState.setStep("Entering email…")
         if (!setText(emailNode, inbox.address)) {
             AppLog.e("Could not type the email address. Stopped.")
-            return false
+            return LoopResult.Stop
         }
         delay(ACTION_DELAY_MS)
 
@@ -251,7 +302,7 @@ class EskimoAutoService : AccessibilityService() {
         if (submit == null) {
             AppLog.e("No Continue/Next button found after the email field.")
             logScreenDump("submit step")
-            return false
+            return LoopResult.Stop
         }
         click(submit)
         delay(1_500L)
@@ -264,21 +315,36 @@ class EskimoAutoService : AccessibilityService() {
         }
         if (!codeScreen) {
             logScreenDump("verification screen")
-            return false
+            return LoopResult.Stop
         }
         if (isSuccessScreen(dumpTexts())) {
             AppLog.i("Reached a success screen without a code step.")
-            return finishLoop()
+            return if (finishLoop()) LoopResult.Done else LoopResult.Stop
         }
 
         // 7. Read the code from the temp inbox.
         LoopState.setStep("Waiting for the code email…")
         val code = withContext(Dispatchers.IO) {
-            tempMail.waitForCode(inbox.token, CODE_WAIT_MS)
+            provider.waitForCode(inbox.token, CODE_WAIT_MS)
         }
         if (code.isNullOrBlank()) {
-            AppLog.e("No verification code arrived within ${CODE_WAIT_MS / 1000}s. Stopped.")
-            return false
+            AppLog.e(
+                "No verification code arrived within ${CODE_WAIT_MS / 1000}s " +
+                    "from ${provider.displayName}.",
+            )
+            // The code never arrived, so nothing was verified: switch to
+            // the next provider and retry the loop instead of stopping.
+            val nextId = TempMailProviders.nextIdAfter(provider.id)
+            if (nextId != null) {
+                preferredProviderId = nextId
+                AppLog.i(
+                    "Switching to ${TempMailProviders.byId(nextId).displayName} " +
+                        "for the next loop.",
+                )
+                return LoopResult.RetryNextProvider
+            }
+            AppLog.e("No other temp-mail provider to try. Stopped.")
+            return LoopResult.Stop
         }
         AppLog.i("Code received, entering it…")
 
@@ -289,11 +355,11 @@ class EskimoAutoService : AccessibilityService() {
         if (codeNode == null) {
             AppLog.e("No code field found on the verification screen.")
             logScreenDump("code entry")
-            return false
+            return LoopResult.Stop
         }
         if (!setText(codeNode, code)) {
             AppLog.e("Could not type the verification code. Stopped.")
-            return false
+            return LoopResult.Stop
         }
         delay(ACTION_DELAY_MS)
         val verify = findClickableNow(
@@ -308,10 +374,10 @@ class EskimoAutoService : AccessibilityService() {
         if (!success) {
             AppLog.e("Could not confirm the account was created. Check Eskimo manually — the account may still exist. Stopped to stay safe.")
             logScreenDump("success check")
-            return false
+            return LoopResult.Stop
         }
         AppLog.i("Success screen reached — account created.")
-        return finishLoop()
+        return if (finishLoop()) LoopResult.Done else LoopResult.Stop
     }
 
     /** Wipes the clear-data app's data so the next loop starts fresh. Never deletes the account. */
